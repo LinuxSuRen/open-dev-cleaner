@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// RunCmd executes an external CLI honoring Env.NoExternal with a timeout.
+// It returns stdout; it is exported for sibling packages (migrate) that
+// probe tool settings.
+func RunCmd(ctx context.Context, env *Env, timeout time.Duration, name string, args ...string) (string, error) {
+	return runCmd(ctx, env, timeout, name, args...)
+}
+
 // runCmd executes an external CLI honoring Env.NoExternal with a timeout.
 // Returns trimmed stdout. A missing binary returns an error.
 func runCmd(ctx context.Context, env *Env, timeout time.Duration, name string, args ...string) (string, error) {
