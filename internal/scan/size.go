@@ -99,6 +99,16 @@ func ParseSize(s string) int64 {
 	return int64(val * float64(mult))
 }
 
+// AllocatedSize returns the on-disk size of a single file (sparse-aware on
+// Unix). The second result is false when the file does not exist.
+func AllocatedSize(path string) (int64, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return 0, false
+	}
+	return fileAllocated(fi), true
+}
+
 // ModTime returns the modification time of path or the zero time.
 func ModTime(path string) time.Time {
 	fi, err := os.Stat(path)

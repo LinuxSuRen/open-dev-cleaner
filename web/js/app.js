@@ -14,36 +14,39 @@
     template: `
       <div>
         <header class="topbar">
-          <div class="brand">
-            <span class="logo">🧹</span>
-            <span>Open Dev Cleaner</span>
-            <span class="ver">v{{ version.version }} · {{ version.goos }}</span>
+          <div class="topbar-row">
+            <div class="brand">
+              <span class="logo">🧹</span>
+              <span>Open Dev Cleaner</span>
+              <span class="ver">v{{ version.version }} · {{ version.goos }}</span>
+            </div>
+            <div class="spacer"></div>
+            <a class="gh-link" href="https://github.com/LinuxSuRen/open-dev-cleaner"
+              target="_blank" rel="noopener" title="GitHub 仓库 · Star 欢迎Star">
+              <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true">
+                <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+              </svg>
+            </a>
+            <button class="btn ghost" @click="toggleTheme" :title="'切换主题'">
+              {{ theme === 'light' ? '🌙' : '☀️' }}
+            </button>
+            <button v-if="tab === 'clean'" class="btn primary" :disabled="scanning" @click="startScan">
+              {{ scanning ? '扫描中…' : (targets.length ? '重新扫描' : '开始扫描') }}
+            </button>
           </div>
-          <div class="spacer"></div>
-          <a class="gh-link" href="https://github.com/LinuxSuRen/open-dev-cleaner"
-            target="_blank" rel="noopener" title="GitHub 仓库 · Star 欢迎Star">
-            <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true">
-              <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
-            </svg>
-          </a>
-          <button class="btn ghost" @click="toggleTheme" :title="'切换主题'">
-            {{ theme === 'light' ? '🌙' : '☀️' }}
-          </button>
-          <button class="btn primary" :disabled="scanning" @click="startScan">
-            {{ scanning ? '扫描中…' : (targets.length ? '重新扫描' : '开始扫描') }}
-          </button>
+          <nav class="tabs" role="tablist" aria-label="功能切换">
+            <button class="tab" role="tab" :aria-selected="tab === 'clean'"
+              :class="{ active: tab === 'clean' }" @click="switchTab('clean')">
+              🧹 清理
+            </button>
+            <button class="tab" role="tab" :aria-selected="tab === 'migrate'"
+              :class="{ active: tab === 'migrate' }" @click="switchTab('migrate')">
+              📦 缓存迁移
+            </button>
+          </nav>
         </header>
 
         <main class="main">
-          <div v-if="scanning || progressText" class="scan-progress">
-            <span class="spinner" v-if="scanning"></span>
-            <span>{{ progressText }}<template v-if="scanning && progressTotal"> ({{ progressDone }}/{{ progressTotal }} 工具)</template></span>
-            <span style="margin-left:auto;color:var(--text-dim)">首次扫描大目录可能需要几十秒</span>
-          </div>
-          <div v-if="scanError" class="scan-progress" style="background:var(--dangerous-weak);color:var(--dangerous)">
-            ⚠️ {{ scanError }}
-          </div>
-
           <template v-if="disks.length">
             <div class="disk-card">
               <div class="disk-head">
@@ -65,6 +68,16 @@
               </div>
             </div>
           </template>
+
+          <template v-if="tab === 'clean'">
+          <div v-if="scanning || progressText" class="scan-progress">
+            <span class="spinner" v-if="scanning"></span>
+            <span>{{ progressText }}<template v-if="scanning && progressTotal"> ({{ progressDone }}/{{ progressTotal }} 工具)</template></span>
+            <span style="margin-left:auto;color:var(--text-dim)">首次扫描大目录可能需要几十秒</span>
+          </div>
+          <div v-if="scanError" class="scan-progress" style="background:var(--dangerous-weak);color:var(--dangerous)">
+            ⚠️ {{ scanError }}
+          </div>
 
           <template v-if="targets.length">
             <div class="summary-grid">
@@ -148,9 +161,14 @@
               <button class="btn primary" @click="startScan">重新扫描</button>
             </template>
           </div>
+          </template>
+
+          <odc-migrate-view v-show="tab === 'migrate'" ref="migrateView"
+            :disks="disks" @refresh-disks="loadDisks">
+          </odc-migrate-view>
         </main>
 
-        <footer class="clean-bar" v-if="targets.length">
+        <footer class="clean-bar" v-if="tab === 'clean' && targets.length">
           <div class="sel-info">
             <div class="big">已选 {{ selectedTargets.length }} 项 · 约 {{ fmt(selectedSize) }}</div>
             <div class="sub">默认勾选"安全"级;谨慎/高风险/危险项请按需手动勾选</div>
@@ -235,6 +253,7 @@
         cleanDone: false,
         cleanSummaryText: '',
         theme: localStorage.getItem('odc-theme') || 'light',
+        tab: localStorage.getItem('odc-tab') === 'migrate' ? 'migrate' : 'clean',
         activeTool: '',
       };
     },
@@ -339,6 +358,14 @@
     methods: {
       riskLabel: ODC.riskLabel,
 
+      switchTab(tab) {
+        this.tab = tab;
+        localStorage.setItem('odc-tab', tab);
+        if (tab === 'migrate' && this.$refs.migrateView) {
+          this.$refs.migrateView.ensurePlan();
+        }
+      },
+
       matchFilter(t) {
         const self = this;
         const matchOne = (x) => {
@@ -380,7 +407,7 @@
               this.activeTool = e.target.getAttribute('data-section');
             }
           }
-        }, { rootMargin: '-72px 0px -60% 0px', threshold: 0 });
+        }, { rootMargin: '-124px 0px -60% 0px', threshold: 0 });
         sections.forEach((s) => this._spy.observe(s));
       },
 
@@ -550,12 +577,18 @@
       this.applyTheme();
       this.loadVersion();
       this.loadDisks(); // disk overview is cheap; scanning stays manual
+      if (this.tab === 'migrate') {
+        this.$nextTick(() => {
+          if (this.$refs.migrateView) this.$refs.migrateView.ensurePlan();
+        });
+      }
     },
   });
 
   app.component('risk-badge', window.ODCRiskBadge);
   app.component('odc-target-row', window.OdcTargetRow);
   app.component('odc-tool-section', window.OdcToolSection);
+  app.component('odc-migrate-view', window.OdcMigrateView);
 
   app.mount('#app');
 })();

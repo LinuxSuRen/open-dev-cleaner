@@ -11,12 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/LinuxSuRen/open-dev-cleaner/internal/migrate"
 	"github.com/LinuxSuRen/open-dev-cleaner/internal/scan"
 	"github.com/LinuxSuRen/open-dev-cleaner/internal/server"
 )
@@ -34,6 +36,9 @@ const usage = `Open Dev Cleaner — 开发者磁盘清理工具 (https://github.
   open-dev-cleaner web [--addr 127.0.0.1:8420] [--no-open]   启动 Web 界面(默认)
   open-dev-cleaner scan [--format table|json] [--risk safe|caution|high|dangerous|all]
   open-dev-cleaner clean --ids id1,id2 [--dry-run] [--yes]
+  open-dev-cleaner migrate --list                           列出可迁移的缓存
+  open-dev-cleaner migrate --to /data/dev-cache [--ids a,b|--all] [--dry-run] [--yes]
+  open-dev-cleaner migrate --revert [--ids a,b] [--dry-run]  迁回本工具迁移过的缓存
   open-dev-cleaner version
 
 环境变量:
@@ -41,6 +46,7 @@ const usage = `Open Dev Cleaner — 开发者磁盘清理工具 (https://github.
   ODC_CACHE      覆盖用户缓存目录
   ODC_APPDATA    覆盖应用数据目录
   ODC_WORKSPACE  追加工作区根目录(多个用 : 分隔)
+  ODC_STATE      覆盖迁移记录文件路径(默认在用户配置目录)
 `
 
 // Run parses args and dispatches. webFS is the embedded frontend.
@@ -58,6 +64,8 @@ func Run(args []string, webFS fs.FS) error {
 		return runScan(args)
 	case "clean":
 		return runClean(args)
+	case "migrate":
+		return runMigrate(args)
 	case "version", "-v", "--version":
 		fmt.Printf("open-dev-cleaner %s (%s, %s, %s/%s)\n", Version, Commit, BuildDate, runtime.GOOS, runtime.GOARCH)
 		return nil
@@ -89,6 +97,7 @@ func runWeb(args []string, webFS fs.FS) error {
 		return err
 	}
 	srv := server.New(env, sub)
+	srv.SetListenAddr(*addr)
 	server.Version, server.Commit, server.BuildDate = Version, Commit, BuildDate
 
 	if !*noOpen {
@@ -291,4 +300,179 @@ func runClean(args []string) error {
 // sortTargets is a small helper kept for CLI sorting needs.
 func sortTargets(ts []*scan.Target) {
 	sort.SliceStable(ts, func(i, j int) bool { return ts[i].SumSize() > ts[j].SumSize() })
+}
+
+func runMigrate(args []string) error {
+	f := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	list := f.Bool("list", false, "只列出可迁移缓存,不做任何修改")
+	to := f.String("to", "", "迁移目标根目录,例如 /data/dev-cache")
+	ids := f.String("ids", "", "要迁移(或迁回)的目标 ID,逗号分隔")
+	all := f.Bool("all", false, "迁移全部可迁移项")
+	revert := f.Bool("revert", false, "迁回由本工具迁移过的缓存")
+	dry := f.Bool("dry-run", false, "只预览,不移动数据")
+	yes := f.Bool("yes", false, "跳过交互确认")
+	format := f.String("format", "table", "输出格式: table | json")
+	noExternal := f.Bool("no-external", false, "不调用外部命令")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	jsonOut := *format == "json"
+
+	env := scan.DetectEnv()
+	env.NoExternal = *noExternal
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	planner := migrate.NewPlanner(env)
+	cands := planner.Plan(ctx, func(msg string) {
+		if !jsonOut {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+	}, nil)
+
+	if *revert {
+		selected := pickCandidates(cands, *ids, true, migrate.StatusMigrated)
+		if len(selected) == 0 {
+			return fmt.Errorf("没有可迁回的缓存(需要本工具的迁移记录)")
+		}
+		if err := confirmMigration("迁回", selected, *dry, *yes, jsonOut); err != nil {
+			return err
+		}
+		engine := migrate.NewEngine(env)
+		return reportMigration(engine.Revert(ctx, selected, *dry, os.Stdout))
+	}
+
+	wantList := *list || (*to == "" && !*all && *ids == "")
+	if wantList {
+		if jsonOut {
+			return encodeMigrationPlan(cands)
+		}
+		printMigrationPlan(cands)
+		return nil
+	}
+	if *to == "" {
+		return fmt.Errorf("迁移需要 --to 指定目标根目录")
+	}
+	if !filepath.IsAbs(*to) {
+		return fmt.Errorf("--to 需要绝对路径: %s", *to)
+	}
+
+	selected := pickCandidates(cands, *ids, *all, migrate.StatusReady)
+	if len(selected) == 0 {
+		return fmt.Errorf("没有匹配的可迁移缓存")
+	}
+	if err := confirmMigration("迁移", selected, *dry, *yes, jsonOut); err != nil {
+		return err
+	}
+	engine := migrate.NewEngine(env)
+	results := engine.Migrate(ctx, migrate.MigrateRequest{
+		Candidates: selected, TargetRoot: *to, DryRun: *dry,
+	}, os.Stdout)
+	return reportMigration(results)
+}
+
+// pickCandidates selects candidates by status; --ids overrides the status
+// filter so a rejected item still reports its own reason.
+func pickCandidates(cands []*migrate.Candidate, idsCSV string, all bool, wantStatus string) []*migrate.Candidate {
+	if idsCSV != "" {
+		var out []*migrate.Candidate
+		for _, id := range strings.Split(idsCSV, ",") {
+			id = strings.TrimSpace(id)
+			for _, c := range cands {
+				if c.ID == id {
+					out = append(out, c)
+					break
+				}
+			}
+		}
+		return out
+	}
+	var out []*migrate.Candidate
+	for _, c := range cands {
+		if all && c.Status == wantStatus {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func printMigrationPlan(cands []*migrate.Candidate) {
+	if len(cands) == 0 {
+		fmt.Println("没有发现可迁移的缓存")
+		return
+	}
+	for _, c := range cands {
+		status := "可迁移"
+		switch c.Status {
+		case migrate.StatusMigrated:
+			status = "已迁移"
+		case migrate.StatusBlocked:
+			status = "不可迁移"
+		}
+		fmt.Printf("%-24s %-8s %10s  %s\n", c.ID, status, scan.FormatSize(c.Size), c.Title)
+		if c.Status == migrate.StatusMigrated && c.MigratedTo != "" {
+			fmt.Printf("    %s → %s\n", c.Path, c.MigratedTo)
+			if !c.Recorded {
+				fmt.Println("    (外部创建的链接,本工具无法自动迁回)")
+			}
+			continue
+		}
+		fmt.Printf("    %s\n", c.Path)
+		if c.Note != "" {
+			fmt.Printf("    提示: %s\n", c.Note)
+		}
+	}
+	summary := migrate.SummarizePlan(cands)
+	fmt.Printf("\n共 %d 项,可迁移 %d 项,合计约 %s\n", summary.Candidates, summary.Migratable, scan.FormatSize(summary.TotalSize))
+}
+
+func encodeMigrationPlan(cands []*migrate.Candidate) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(map[string]any{
+		"candidates": cands,
+		"summary":    migrate.SummarizePlan(cands),
+	})
+}
+
+func confirmMigration(verb string, selected []*migrate.Candidate, dry, yes, jsonOut bool) error {
+	var total int64
+	for _, c := range selected {
+		total += c.Size
+	}
+	if !jsonOut {
+		fmt.Printf("将%s %d 项,合计约 %s:\n", verb, len(selected), scan.FormatSize(total))
+		for _, c := range selected {
+			fmt.Printf("  [%s] %10s  %s\n", c.ID, scan.FormatSize(c.Size), c.Title)
+		}
+	}
+	if dry || yes {
+		return nil
+	}
+	fmt.Printf("确认%s? 输入 yes 继续: ", verb)
+	var answer string
+	_, _ = fmt.Scanln(&answer)
+	if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
+		return fmt.Errorf("已取消")
+	}
+	return nil
+}
+
+func reportMigration(results []migrate.Result) error {
+	var okCount, fails int
+	var moved int64
+	for _, res := range results {
+		if res.OK {
+			okCount++
+			moved += res.Bytes
+			continue
+		}
+		fails++
+		fmt.Printf("✗ %s: %s\n", res.Title, res.Message)
+	}
+	fmt.Printf("完成: %d 项成功,%d 项失败,共移动约 %s\n", okCount, fails, scan.FormatSize(moved))
+	if fails > 0 {
+		return fmt.Errorf("%d 项未完成", fails)
+	}
+	return nil
 }

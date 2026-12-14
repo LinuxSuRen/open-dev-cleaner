@@ -12,10 +12,11 @@ A cross-platform (Windows / macOS / Linux) open-source disk cleaner for develope
 
 - **一键扫描**:并发扫描十几个开发工具生态的磁盘占用(见下表)
 - **磁盘概览**:按平台展示全部卷的总空间/剩余空间——Linux 遍历 `/proc/mounts` 挂载点、macOS 识别 APFS 卷(`/` 与 `/Volumes/*`)、Windows 枚举盘符并区分本地/可移动/网络驱动器;清理完成后自动刷新
+- **缓存迁移**:把 Go / npm / Docker 的缓存搬到空间更大的分区,原路径留链接,工具照常使用;迁移可一键迁回,与清理并行(Web 顶部标签页 / `migrate` 子命令)
 - **危险等级分级**:每个清理项都标注 `安全 / 谨慎 / 高风险 / 危险` 四级,默认只勾选安全项,危险项需输入确认
 - **Web 界面**:Vue 3 驱动的响应式界面,支持暗色主题、搜索、风险过滤、实时清理日志(SSE 流式)
 - **单二进制**:前端(Vue 运行时 + 组件)全部 `go:embed` 嵌入,编译产物一个文件,零依赖、离线可用
-- **API**:`GET /api/disks` 各卷用量、`GET /api/scan` 扫描、`POST /api/clean` 清理,便于二次集成
+- **API**:`GET /api/disks` 各卷用量、`GET /api/scan` 扫描、`POST /api/clean` 清理、`GET/POST /api/migrations` 缓存迁移,便于二次集成
 - **跨平台**:同一份代码支持 Windows / macOS / Linux(amd64 / arm64)
 - **CLI + Web 双模式**:既能开网页点选,也能在终端 `scan` / `clean` / `--dry-run`
 - **安全护栏**:目录删除强制校验"安全根",绝不越界;`--dry-run` 全链路预览
@@ -56,9 +57,15 @@ open-dev-cleaner scan --risk safe           # 只看安全项
 open-dev-cleaner scan --format json         # JSON 输出,便于脚本处理
 open-dev-cleaner clean --all --risk safe --yes   # 清理全部安全项
 open-dev-cleaner clean --ids go:build-cache,docker:dangling --dry-run
+
+# 缓存目录迁移(与清理并行)
+open-dev-cleaner migrate --list                                  # 查看可迁移缓存
+open-dev-cleaner migrate --to /data/dev-cache --all --dry-run    # 预览
+open-dev-cleaner migrate --to /data/dev-cache --ids go:build-cache,node:npm-cache --yes
+open-dev-cleaner migrate --revert --ids go:build-cache --yes     # 迁回
 ```
 
-环境变量:`ODC_WORKSPACE`(追加要扫描的工作区根目录,`:` 分隔)。
+环境变量:`ODC_WORKSPACE`(追加要扫描的工作区根目录,`:` 分隔)、`ODC_STATE`(迁移记录文件路径,默认在用户配置目录)。
 
 ## 🗂 支持的工具 / Supported tools
 
@@ -84,6 +91,33 @@ open-dev-cleaner clean --ids go:build-cache,docker:dangling --dry-run
 | **浏览器** | Chrome / Edge / Firefox 缓存(不碰书签密码) | 谨慎 |
 | **系统** | Homebrew 缓存与旧版本、Xcode DerivedData / DeviceSupport、临时目录 | 安全 / 谨慎 |
 
+## 📦 缓存目录迁移 / Cache migration
+
+反复清理只是临时方案。如果机器上还有空间更大的分区,可以把缓存整体搬过去:**数据移走,原路径留下链接或更新工具配置,工具完全无感**。Web 界面顶部「缓存迁移」标签页与「清理」并行,CLI 用 `migrate` 子命令。
+
+| 工具 | 迁移对象 | 落地方式 | Windows | macOS | Linux |
+|---|---|---|---|---|---|
+| **Go** | `GOCACHE` 构建缓存、`GOMODCACHE` 模块缓存 | 移动目录 + 原路径链接 | 目录联接(junction) | ✅ 符号链接 | ✅ 符号链接 |
+| **npm** | `_cacache` 包缓存 | 移动目录 + 原路径链接 | 目录联接 | ✅ 符号链接 | ✅ 符号链接 |
+| **Docker** | 镜像 / 容器 / 数据卷的数据目录(`data-root`) | 停守护进程 → 移动 → 改写 `/etc/docker/daemon.json` → 重启 | 手动(Docker Desktop 设置) | 手动(Docker Desktop 设置) | ✅ 自动(需 root) |
+
+Docker Desktop 在 macOS / Windows 上把镜像存放在虚拟机磁盘里,无法在保证安全的前提下由本工具搬动,界面会给出 Docker Desktop 设置路径(Resources → Advanced → Disk image location)引导手动迁移。
+
+安全工作方式:
+
+1. **复制 → 校验 → 切换**:先完整复制到目标分区,校验字节数与文件数、并再次确认复制期间缓存没有被写入,之后才重命名原目录、建立链接;任一步失败都会回滚,不会丢数据(迁移 Go/npm 缓存时建议先关闭正在构建或安装依赖的程序)
+2. **前置检查**:目标目录可写、源与目标不互相嵌套、目标分区剩余空间足够(按源大小预留 5% + 64MB 余量);同一分区迁移会明确提示"不会释放空间"
+3. **可迁回**:每次迁移记入用户配置目录的 `migrations.json`(可用 `ODC_STATE` 覆盖),「迁回」只处理本工具有记录的迁移;手工创建的链接不会被自动搬回
+4. **Docker 护栏**:仅 Linux、需要 root、有运行中容器时拒绝执行;使用 GNU `cp -a` 保留硬链接/扩展属性/设备节点,`daemon.json` 原子写入并先备份,只有 Docker 确认从新目录启动后才删除旧数据,失败会自动恢复原配置并明确告知数据当前所在位置
+
+API:
+
+- `GET /api/migrations`:默认 SSE,逐项推送 `progress` / `candidate` / `done`;加 `?format=json` 获取完整计划
+- `POST /api/migrations`:SSE 推送 `log` / `result` / `done`
+  - 迁移:`{"ids":["go:build-cache"],"targetRoot":"/data/dev-cache","confirm":true}`
+  - 迁回:`{"ids":["go:build-cache"],"action":"revert","confirm":true}`
+  - `dryRun:true` 只预览;同一时间只允许一个迁移任务(并发请求返回 409)
+
 ## ⚠️ 危险等级说明 / Risk levels
 
 | 等级 | 含义 | 示例 |
@@ -97,6 +131,8 @@ open-dev-cleaner clean --ids go:build-cache,docker:dangling --dry-run
 
 - 每个目录型清理目标都声明 `allowedRoot`(安全根),删除前强制校验路径必须在安全根**内部**,且不允许删除安全根本身
 - 危险级目标在 API 层要求 `dangerConfirm`,前端额外要求输入 `DELETE`
+- 迁移会校验目标路径、磁盘空间与迁移记录:只允许迁回本工具记录过的迁移,拒绝源/目标嵌套与已存在的非空目标目录
+- Web API 校验 Host / Origin / `Sec-Fetch-Site`,并只接受 `application/json` 请求体,降低 CSRF 与 DNS rebinding 风险
 - Web 服务默认只监听 `127.0.0.1`,不会暴露到局域网
 - `--dry-run` / API `dryRun` 全链路只打印不执行
 
@@ -114,9 +150,10 @@ make snapshot  # goreleaser 多平台构建
 main.go                     # 入口 + go:embed web
 internal/scan/              # 扫描引擎:类型、Provider、清理执行器、测试
   provider_*.go             # 各工具扫描器(Go/Node/Java/Python/Rust/Docker/Ollama/...)
+internal/migrate/           # 缓存目录迁移:发现、复制校验、链接/联接、Docker data-root、迁移记录
 internal/server/            # HTTP + SSE API + 静态资源
-internal/cli/               # scan / clean / web 子命令
-web/                        # Vue 3 前端(无需构建链,vendor 运行时已提交)
+internal/cli/               # scan / clean / migrate / web 子命令
+web/                        # Vue 3 前端(无需构建链,vendor 运行时已提交;js/api.js 统一请求层)
 ```
 
 新增一个工具的扫描器只需实现 `Provider` 接口并在 `DefaultProviders()` 注册:
