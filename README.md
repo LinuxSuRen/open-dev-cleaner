@@ -122,6 +122,10 @@ web/                        # Vue 3 前端(无需构建链,vendor 运行时已�
 新增一个工具的扫描器只需实现 `Provider` 接口并在 `DefaultProviders()` 注册:
 `Key() / Title() / Scan(ctx, env, emit)`。
 
+## 🔗 相关项目 / Related projects
+
+- [Mole](https://github.com/tw93/Mole) — 可在终端交互式查看磁盘占用、定位大文件，也支持清理项目构建产物。
+
 ## 📄 License
 
 [MIT](LICENSE) © LinuxSuRen
